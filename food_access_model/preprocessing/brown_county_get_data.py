@@ -29,7 +29,7 @@ from shapely.strtree import STRtree
 from pyproj import Transformer
 from dotenv import load_dotenv 
 
-INCLUDE_CENSUS_STORES = False
+INCLUDE_OSM_STORES = False
 STORES_CSV = "BC_stores.csv"
 
 # Local Application Imports
@@ -395,7 +395,11 @@ def process_food_stores(
     Returns:
         STRtree: Spatial index of all geometric elements including food stores.
     """
-    if INCLUDE_CENSUS_STORES:
+    store_tuples_strPoly: List[Tuple] = []
+    store_tuples_Poly: List[Tuple] = []
+    store_id = 0
+
+    if INCLUDE_OSM_STORES:
         features = ox.features.features_from_point(
             center_point,
             dist=dist * 3,
@@ -406,37 +410,57 @@ def process_food_stores(
         )
         features = features.to_crs("epsg:3857")
         features = features[["shop", "geometry", "name"]]
+
+        for row in features.itertuples():
+            point = row.geometry.centroid if not isinstance(row.geometry, Point) else row.geometry
+
+            if row.shop in ["supermarket", "grocery", "greengrocer"]:
+                polygon = Polygon([
+                    (point.x + 50 * math.cos(math.radians(angle)), point.y + 50 * math.sin(math.radians(angle)))
+                    for angle in range(0, 360, 60)
+                ])
+            else:
+                polygon = Polygon([
+                    (point.x, point.y + 20),
+                    (point.x + 25, point.y - 30),
+                    (point.x - 25, point.y - 30)
+                ])
+
+            map_elements.append(polygon.buffer(20))
+            store_tuples_strPoly.append((None, 0, str(row.shop), str(polygon), str(row.name), store_id))
+            store_tuples_Poly.append((None, 0, str(row.shop), polygon, str(row.name), store_id))
+            store_id += 1
     else:
-        import geopandas as gpd
-        features = gpd.GeoDataFrame(columns=["shop", "geometry", "name"], geometry="geometry")
-        logging.info("INCLUDE_CENSUS_STORES=False — skipping OpenStreetMap store fetch.")
+        logging.info("INCLUDE_OSM_STORES=False — loading curated stores from %s", STORES_CSV)
+        transformer = Transformer.from_crs("epsg:4326", "epsg:3857", always_xy=True)
+        csv_path = os.path.join(os.path.dirname(__file__), STORES_CSV)
+        df = pd.read_csv(csv_path)
 
-    store_tuples_strPoly: List[Tuple] = []
-    store_tuples_Poly: List[Tuple] = []
+        for _, row in df.iterrows():
+            lon, lat = transformer.transform(float(row['lat']), float(row['long']))
+            shop_type = str(row['Type'])[:15]
+            store_name = str(row['Name'])[:50]
 
-    store_id = 0
-    for row in features.itertuples():
-        point = row.geometry.centroid if not isinstance(row.geometry, Point) else row.geometry
+            if shop_type in ["supermarket", "grocery", "greengrocer"]:
+                polygon = Polygon([
+                    (lon + 50 * math.cos(math.radians(angle)), lat + 50 * math.sin(math.radians(angle)))
+                    for angle in range(0, 360, 60)
+                ])
+            else:
+                polygon = Polygon([
+                    (lon, lat + 20),
+                    (lon + 25, lat - 30),
+                    (lon - 25, lat - 30)
+                ])
 
-        if row.shop in ["supermarket", "grocery", "greengrocer"]:
-            polygon = Polygon([
-                (point.x + 50 * math.cos(math.radians(angle)), point.y + 50 * math.sin(math.radians(angle)))
-                for angle in range(0, 360, 60)
-            ])
-        else:
-            polygon = Polygon([
-                (point.x, point.y + 20),
-                (point.x + 25, point.y - 30),
-                (point.x - 25, point.y - 30)
-            ])
+            map_elements.append(polygon.buffer(20))
+            store_tuples_strPoly.append((None, 0, shop_type, str(polygon), store_name, store_id))
+            store_tuples_Poly.append((None, 0, shop_type, polygon, store_name, store_id))
+            store_id += 1
 
-        map_elements.append(polygon.buffer(20))
-        # New format: (simulation_instance, simulation_step, shop, geometry, name, store_id)
-        store_tuples_strPoly.append((None, 0, str(row.shop), str(polygon), str(row.name), store_id))
-        store_tuples_Poly.append((None, 0, str(row.shop), polygon, str(row.name), store_id))
-        store_id += 1
-    
-    return (STRtree(map_elements),store_tuples_Poly, store_tuples_strPoly)  
+        logging.info("Loaded %d curated stores from CSV", store_id)
+
+    return (STRtree(map_elements), store_tuples_Poly, store_tuples_strPoly)  
 
 def create_households_table(cursor: psycopg2.extensions.cursor) -> str:
     """
@@ -901,11 +925,10 @@ def process_housing_areas(
                         logging.warning(f"First attribute assignment error: {e}")
                     continue
 
-                if store_tuples:
-                    nearest_store = get_nearest_store(house, store_tuples, shapely.wkt.loads)
-                    if nearest_store is None:
-                        failed_store += 1
-                        continue
+                nearest_store = get_nearest_store(house, store_tuples, shapely.wkt.loads)
+                if nearest_store is None:
+                    failed_store += 1
+                    continue
 
                 success += 1
 
@@ -1080,26 +1103,16 @@ def main() -> None:
         connection.rollback()
         raise
 
-    if INCLUDE_CENSUS_STORES:
-        logging.info("Inserting census food stores from OpenStreetMap...")
-        food_stores_query = "INSERT INTO food_stores (simulation_instance, simulation_step, shop, geometry, name, store_id) VALUES %s"
-        store_tuples_with_id = [(simulation_instance_id, step, shop, geom, name, sid) 
-                                for (_, step, shop, geom, name, sid) in simulation_data['stores']]
-        try:
-            extras.execute_values(cursor, food_stores_query, store_tuples_with_id)
-        except psycopg2.Error as e:
-            logging.error(f"Food stores insertion failed: {e}")
-            connection.rollback()
-            raise
-    else:
-        logging.info("INCLUDE_CENSUS_STORES=False — inserting curated local stores...")
-        import subprocess
-        insert_script = os.path.join(os.path.dirname(__file__), '..', '..', 'insert_stores.py')
-        result = subprocess.run([sys.executable, insert_script, STORES_CSV], capture_output=True, text=True)
-        if result.returncode == 0:
-            logging.info(f"insert_stores.py completed successfully:\n{result.stdout}")
-        else:
-            logging.error(f"insert_stores.py failed:\n{result.stderr}")
+    logging.info("Inserting food stores...")
+    food_stores_query = "INSERT INTO food_stores (simulation_instance, simulation_step, shop, geometry, name, store_id) VALUES %s"
+    store_tuples_with_id = [(simulation_instance_id, step, shop, geom, name, sid) 
+                            for (_, step, shop, geom, name, sid) in simulation_data['stores']]
+    try:
+        extras.execute_values(cursor, food_stores_query, store_tuples_with_id)
+    except psycopg2.Error as e:
+        logging.error(f"Food stores insertion failed: {e}")
+        connection.rollback()
+        raise
 
     logging.info("Inserting households into the database...")
     # Update household tuples with simulation_instance_id
